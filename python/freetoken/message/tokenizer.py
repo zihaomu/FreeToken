@@ -53,6 +53,7 @@ class DetokenizeMsg(BaseTokenizerMsg):
     # plus every intermediate reply when sampling_params.timings_per_token was set;
     # None on other intermediate replies, errors and aborts.
     timings: dict | None = None
+    native_stats: dict | None = None
 
 
 @dataclass

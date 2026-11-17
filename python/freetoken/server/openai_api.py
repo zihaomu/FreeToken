@@ -24,6 +24,7 @@ from .function_call_parser import ToolCallItem
 from .request_logger import log_request
 from .generation import (
     BACKEND_FAILED,
+    BACKEND_UNAVAILABLE,
     DEFAULT_MAX_OUTPUT_TOKENS,
     ContentDelta,
     GenDone,
@@ -46,6 +47,7 @@ from .generation import (
 #: The wire superset plus "off", DeepSeek's disable synonym that
 #: effort_toggle_kwargs has always honored.
 _ACCEPTED_EFFORTS = (*KNOWN_REASONING_EFFORTS, "off")
+_BACKEND_ERROR_STATUS = {BACKEND_FAILED: 500, BACKEND_UNAVAILABLE: 503}
 
 
 def _thinking_type(req: Any) -> str | None:
@@ -146,7 +148,7 @@ def register_openai_routes(
         efforts, default_effort = await _effort_fields(state)
         return ModelList(data=[ModelCard(
             id=model_id,
-            root=state.config.model_path,
+            root=getattr(getattr(state.config, "native_config", None), "model", state.config.model_path),
             max_model_len=ctx,
             context_length=ctx,
             supported_reasoning_efforts=efforts,
@@ -212,12 +214,12 @@ async def handle_chat_completion(
         # through GenerationError; only the stream path needs the pre-check.
         err = await prerender_error(spec, state)
         if err is not None:
-            return create_error_response(str(err), code=err.code)
+            return _reply_error_response(str(err), err.code)
 
     try:
         uid = await submit_generation(spec, state)
     except GenerationError as exc:
-        return create_error_response(str(exc), code=exc.code)
+        return _reply_error_response(str(exc), exc.code)
 
     if req.stream:
         chunks = stream_chat_completion_chunks(uid, req, state, spec)
@@ -591,12 +593,11 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
 
 
 def _reply_error_type(code: str | None) -> str:
-    return "server_error" if code == BACKEND_FAILED else "invalid_request_error"
+    return "server_error" if code in _BACKEND_ERROR_STATUS else "invalid_request_error"
 
 
 def _reply_error_response(message: str, code: str | None) -> JSONResponse:
-    """A failed generation reply: a dead backend is a server fault (500), anything else a bad request."""
-    status = 500 if code == BACKEND_FAILED else 400
+    status = _BACKEND_ERROR_STATUS.get(code, 400)
     return create_error_response(message, status_code=status, err_type=_reply_error_type(code), code=code)
 
 

@@ -46,6 +46,7 @@ from .reasoning_parser import (
 
 #: ``UserReply.error_code`` of the replies that end in-flight requests after a backend worker death.
 BACKEND_FAILED = "backend_failed"
+BACKEND_UNAVAILABLE = "backend_unavailable"
 
 
 class GenerationError(ValueError):
@@ -63,7 +64,7 @@ class GenerationError(ValueError):
 
     @property
     def server_fault(self) -> bool:
-        return self.code == BACKEND_FAILED
+        return self.code in (BACKEND_FAILED, BACKEND_UNAVAILABLE)
 
 
 # --------------------------------------------------------------------------- #
