@@ -273,6 +273,8 @@ committed draft accounting, and Qwen Flash Next E4M3 KV dispatch and fused store
 The upstream source is frozen at 2a2b756371c26f2768b8d129a098df275ace2c73.
 The AQL queue and chained-kernel synchronization fixes are backported from
 8f2e511fcccc203f86dc6b0055e838e8e559fb5d and 946a6f9e2bc7cf12b058b260b1754b5eb03a55b4.
+The short IQR verification kernels and their numerical checks are backported
+from 1d94e416a6b073c15360e7c84b52fc382d168e98.
 
 FreeToken also adds opt-in checkpoint row-copy and independent byte-readback diagnostics in core/mem/kv.cpp; these are disabled for normal performance runs.
 FreeToken adds an opt-in trunk-only prefix page fingerprint audit in core/engine.cpp and engine.h; follower ranks use the leader block table.
