@@ -17,6 +17,7 @@ import torch
 from freetoken.mm import MM_PAD_SHIFT_VALUE, restore_placeholder
 
 from freetoken.core import Batch
+from freetoken.kvcache.base import QSAStorageError
 from freetoken.kernel.pinned import alloc_pinned_tensor
 from freetoken.utils import init_logger
 
@@ -178,6 +179,7 @@ class DiskRowTable:
         )
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes
+        self.payload_read_bytes = 0
         # allocated up front: pinned alloc inside stream capture is illegal; one replay consumes it at a time
         self._graph_pinned = alloc_pinned_tensor(max_graph_rows * self._token_bytes, dtype=torch.uint8)
         self._graph_pinned.zero_()  # padded decode lanes read whatever sits here
@@ -272,6 +274,7 @@ class DiskRowTable:
             self._store.stage(run.data_ptr(), run.numel() - 2, pinned.data_ptr() + offset * self._token_bytes)
             offset += run.numel() - 2
         self._store.flush(self._flag.data_ptr() if graph and self._wait_sync else 0)
+        self.payload_read_bytes += offset * self._token_bytes
 
     def _ple_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.image_token_id is None:
@@ -330,6 +333,10 @@ class DiskRowTable:
         if self._worker is not None:
             try:
                 yield
+            except QSAStorageError:
+                # Eager tier IO failed after PLE staging. No graph WAIT was submitted;
+                # the finally block drains the PLE worker before the next request.
+                raise
             except BaseException:
                 self._failed = True
                 raise

@@ -143,6 +143,10 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         kv_format=getattr(config, "kv_format", NONE),
         num_state_rows=num_state_rows,
         qsa_index_fp8=getattr(config, "qsa_indexer_dtype", "auto") == "fp8",
+        qsa_backing=getattr(config, "qsa_kv_backing", None),
+        qsa_hot_groups=getattr(config, "qsa_hot_groups", 1024),
+        qsa_prefetch=getattr(config, "qsa_kv_prefetch", False),
+        qsa_trace=getattr(config, "qsa_trace", None),
     )
 
 
@@ -158,6 +162,10 @@ def create_kvcache_pool(
     kv_format: KVFormat = NONE,
     num_state_rows: Sequence[int] = (),
     qsa_index_fp8: bool = False,
+    qsa_backing: str | None = None,
+    qsa_hot_groups: int = 1024,
+    qsa_prefetch: bool = False,
+    qsa_trace: str | None = None,
 ) -> BaseKVCachePool:
     if model_config.has_swa_attention:
         from .hybrid_swa_pool import HybridSWAKVCache, ordered_window_states
@@ -243,7 +251,8 @@ def create_kvcache_pool(
             layer_ids=spec.layer_ids,
             mrope=model_config.model_is_mrope,
             kv_format=kv_format,
-            index_fp8=qsa_index_fp8,
+            index_fp8=qsa_index_fp8, backing=qsa_backing, hot_groups=qsa_hot_groups,
+            prefetch=qsa_prefetch, trace=qsa_trace,
         )
 
     if len(kv_specs) == 1 and kv_specs[0].mla:

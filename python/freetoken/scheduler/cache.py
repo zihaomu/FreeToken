@@ -644,6 +644,16 @@ class CacheManager:
         end = div_ceil(req.cached_len, self.page_size) * self.page_size
         return self.page_table[req.table_idx, start:end]
 
+    def discard_failed_qsa_request(self, req, tier) -> None:
+        # The forward can have advanced only some layers. No live or ping-pong GDN
+        # state from this batch can be donated to the radix tree.
+        handle = req.cache_handle
+        private = self.page_table[req.table_idx, handle.cached_len:req.device_len]
+        tier.discard_pages(private[::self.page_size].cpu().tolist())
+        self._free(private)
+        self.unlock(handle)
+        self._free_req_slots(req)
+
     def _free_req_slots(self, req: Req, keep_live: bool = False) -> None:
         """Return a finished request's GDN pool slots: both ping-pong slots, plus the live slot
         unless it was donated to the tree. Idempotent -- clears the refs so a re-entry frees

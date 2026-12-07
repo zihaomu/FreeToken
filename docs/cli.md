@@ -80,6 +80,10 @@ ft serve --model ... --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefi
 | `--attention-backend`, `--attn` | auto | `trtllm`/`fi`/`fa`/`triton`/`dsv4_sparse`/`dsa`; `prefill,decode` pair allowed; auto picks per model + GPU |
 | `--kv-cache-dtype` | auto | How K and V are stored. `auto` keeps the compute dtype. `fp8_per_token_head` (e4m3) and `int8_per_token_head` store 8 bits per element plus one fp32 scale per token and head (two per MLA latent row, for ckv and kpe), about half the KV memory. The `triton`, `qsa_sparse`, `m3_sparse` and `dsa` backends read them; `auto` picks one of these. They need `--dtype bfloat16` and no tensor parallelism. An `mtp` draft stores its KV in the same format. DeepSeek-V4 stores only `fp8_ds_mla` (window and compressed KV as e4m3 with one ue8m0 scale per 64 channels and bf16 rope, 584 B per row; indexer keys as MXFP4, 68 B) and DeepSeek-V4.1 only `nvfp4_ds_mla` (window KV as MXFP8, compressed KV as NVFP4, indexer keys as MXFP4); the names follow vLLM, and `auto` picks them on those models. `nvfp4` stores the QSA K/V as e2m1 values plus one e4m3 scale per 16 channels and no global scale (144 B per 256-wide row); only the `qsa_sparse` backend reads it, and only `qwen4_moe` models accept it |
 | `--qsa-indexer-dtype` | auto | How QSA models (Qwen3.8-Flash-Next, Qwen4 MoE) store the compressed index keys. `auto` keeps the compute dtype; `fp8` stores the keys and the index query as plain e4m3 without scales, halving the compressed key cache. Independent of `--kv-cache-dtype` |
+| `--qsa-kv-backing` | unset | An NVMe directory for an anonymous preallocated QSA main-KV file, or `ram` for a host-memory control. See [tiered QSA KV](qsa-ssd-kv.md). |
+| `--qsa-hot-groups` | 1024 | Resident closed four-token groups per QSA layer. Independent of the logical capacity set with `--num-tokens`. |
+| `--qsa-kv-prefetch` | off | Prefetch missing groups from the preceding selection for the same request and layer. |
+| `--qsa-trace` | unset | Path to a new JSONL file for sampled native QSA selections in eager mode. |
 
 ### MoE offload
 

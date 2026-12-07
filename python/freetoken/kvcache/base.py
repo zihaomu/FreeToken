@@ -12,6 +12,10 @@ from .format import NONE, KVFormat
 logger = init_logger(__name__)
 
 
+class QSAStorageError(OSError):
+    """A required QSA backing transfer failed after retry."""
+
+
 class CacheRebuildRejected(Exception):
     """A runtime cache rebuild was rejected BEFORE any destructive free (e.g. the
     requested geometry does not fit). The old caches are intact and serving continues --

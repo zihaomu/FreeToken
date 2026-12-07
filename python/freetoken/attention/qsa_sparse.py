@@ -44,6 +44,7 @@ from .base import AttentionSpec, BaseAttnBackend, BaseAttnMetadata
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    import numpy as np
     from freetoken.models import ModelConfig
 
 _CPU_PINNED = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
@@ -92,6 +93,9 @@ class QSASparseMetadata(BaseAttnMetadata):
     rope_rows:        torch.Tensor | None = None  # [T] int32 arange
     q_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
     k_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
+    request_ids:      list[int] | None = None
+    tier_locations:   np.ndarray | None = None
+    tier_owners:      np.ndarray | None = None
     # fmt: on
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
@@ -208,6 +212,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
             qo_indptr_cpu=qo_indptr,
             kv_len_cpu=kv_len,
         )
+        if self.kvcache.tier is not None or self.kvcache.trace is not None:
+            md.request_ids = [r.uid for r in reqs]
         batch.attn_metadata = md
         if not is_decode:
             table_idx = torch.tensor([r.table_idx for r in reqs], **_CPU_PINNED)
@@ -289,7 +295,6 @@ class QSASparseAttnBackend(BaseAttnBackend):
         md = batch.attn_metadata
         assert isinstance(md, QSASparseMetadata)
         slot = self._idx_slot[layer_id]
-        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
         if md.block_table is None:
             self._snapshot_decode(md, batch)
         if slot == 0 or md.cmp_rows is None:
@@ -298,9 +303,29 @@ class QSASparseAttnBackend(BaseAttnBackend):
             # cached plan would bake the warmup's addresses into the graph.
             self._plan_index_writes(md, batch)
 
+        tier = self.kvcache.tier
+        if self.kvcache.trace is not None:
+            self.kvcache.trace.begin_layer(tier)
+        if tier is None:
+            self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
+        else:
+            if slot == 0:
+                md.tier_locations = batch.out_loc.cpu().numpy()
+                md.tier_owners = md.ring_slots[md.token_to_req.long()].cpu().numpy()
+            self.kvcache.store_kv(k, v, batch.out_loc, layer_id,
+                                  owners=md.tier_owners, locations=md.tier_locations)
+            if md.is_decode:
+                tier.prefetch(slot, md.request_ids)
         self._update_index_cache(index, md, slot)
         indices = self._select(index, md, slot)
-        return qsa_sparse_paged_attention(
+        if tier is not None:
+            result = tier.attend(layer_id, indices, md, q)
+            if self.kvcache.trace is not None:
+                self.kvcache.trace.finish_layer(tier)
+            return result
+        if self.kvcache.trace is not None:
+            self.kvcache.trace.consume()
+        result = qsa_sparse_paged_attention(
             q,
             self.kvcache.k_cache(layer_id),
             self.kvcache.v_cache(layer_id),
@@ -312,6 +337,9 @@ class QSASparseAttnBackend(BaseAttnBackend):
             k_scale=self.kvcache.k_scale(layer_id),
             v_scale=self.kvcache.v_scale(layer_id),
         )
+        if self.kvcache.trace is not None:
+            self.kvcache.trace.finish_layer(None)
+        return result
 
     def _plan_index_writes(self, md: QSASparseMetadata, batch: Batch) -> None:
         """Per-token slab row and ring row for this forward; the other QSA layers reuse it
@@ -435,6 +463,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
             )
             blocks = self._scratch("blocks", end - start, self.block_topk, dtype=torch.int32)
             self._top_blocks(logits, visible, blocks)
+            if self.kvcache.trace is not None:
+                self.kvcache.trace.record(slot, blocks, md, start)
             expand_qsa_block_indices(
                 blocks,
                 positions[chunk],

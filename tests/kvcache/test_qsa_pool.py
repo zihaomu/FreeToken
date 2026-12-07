@@ -217,3 +217,130 @@ def test_resolve_pool_class_and_factory():
 
     with pytest.raises(ValueError, match="num_req_slots"):
         create_kvcache_pool(mc, num_pages=4, page_size=64, dtype=torch.bfloat16, device=DEV)
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_backing_record_isolation_and_short_reads(tmp_path, monkeypatch, memory):
+    import os
+    from freetoken.kvcache.qsa_tier import GroupStore, RECORD
+
+    store = GroupStore("ram" if memory else tmp_path, 3)
+    try:
+        payload = bytes((i % 251 for i in range(RECORD)))
+        store.transfer(1, payload, write=True)
+        dest = bytearray(RECORD)
+        original = os.preadv
+        monkeypatch.setattr(os, "preadv", lambda fd, views, off: original(fd, [views[0][:53]], off))
+        store.transfer(1, dest)
+        assert dest == payload
+        store.transfer(0, dest)
+        assert dest == bytes(RECORD)
+        if not memory:
+            os.ftruncate(store.file.fileno(), RECORD + 17)
+            with pytest.raises(OSError, match="short KV"):
+                store.transfer(1, dest)
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires QSA Triton kernels")
+def test_tier_preserves_encoded_groups_on_append_fork_and_slot_reuse(tmp_path, monkeypatch):
+    import numpy as np
+    from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+    from freetoken.kvcache.format import FP4_E4M3_B16
+    from freetoken.kvcache.qsa_tier import RECORD, PAYLOAD
+
+    cfg = dict(num_kv_heads=2, num_layers=1, head_dim=256, num_pages=4, page_size=64,
+               dtype=torch.bfloat16, device=torch.device("cuda"), index_head_dim=128, num_index_layers=1,
+               index_ratio=4, num_req_slots=2, kv_format=FP4_E4M3_B16, index_fp8=True)
+    resident = QSAKVCache(**cfg)
+    pooled = QSAKVCache(**cfg, backing=tmp_path, hot_groups=3)
+    tier = pooled.tier
+    assert pooled.unit_bytes()[0] == 32
+    assert pooled.k_cache(0).numel() == 5 * 4 * 2 * 128
+    table = torch.tensor([[0, 1], [0, 2]], device="cuda", dtype=torch.int32)
+    md = SimpleNamespace(is_decode=False, block_table=table, request_ids=[1, 2],
+                         token_to_req=torch.tensor([0, 1], device="cuda", dtype=torch.int32))
+    torch.manual_seed(19)
+    try:
+        for owner, a, b in [(0, 0, 3), (0, 3, 4), (0, 4, 5), (0, 5, 63),
+                            (0, 63, 64), (0, 64, 65), (1, 128, 131), (1, 131, 134),
+                            (0, 65, 69), (1, 128, 133)]:
+            locations = np.arange(a, b, dtype=np.int32)
+            k, v = torch.randn(2, b - a, 512, device="cuda", dtype=torch.bfloat16)
+            resident.store_kv(k, v, torch.as_tensor(locations, device="cuda"), 0)
+            pooled.store_kv(k, v, None, 0, owners=np.full(b - a, owner), locations=locations)
+        views = [resident.k_cache(0), resident.v_cache(0), resident.k_scale(0), resident.v_scale(0)]
+        for group in (0, 1, 15, 16, 32):
+            expected = torch.cat([view.reshape(64, -1)[group] for view in views]).cpu().numpy()
+            data = bytearray(RECORD)
+            tier.store.transfer(group, data)
+            assert data[:PAYLOAD] == expected.tobytes()
+        # Both branches see the same first page. Only the physical page for the suffix differs.
+        indices = torch.tensor([[8, 9, 10, 11, 64, 65, 66, 67, 68, -1, -1],
+                                [0, 1, 2, 3, 64, 65, 66, 67, 68, -1, -1]], device="cuda", dtype=torch.int32)
+        q = torch.randn(2, 8, 256, dtype=torch.bfloat16, device="cuda")
+        def args(p):
+            return dict(k_scale=p.k_scale(0), v_scale=p.v_scale(0), kv_format=p.kv_format)
+        ref = qsa_sparse_paged_attention(q, *views[:2], indices, table, md.token_to_req, **args(resident))
+        got = tier.attend(0, indices, md, q)
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+        assert tier.stats["miss_groups"] > 0
+
+        state = tier.layers[0]
+        state.drop_hot(0)
+        transfer = tier.store.transfer
+        def failed_read(record, data, write=False):
+            raise OSError("injected record read failure")
+        monkeypatch.setattr(tier.store, "transfer", failed_read)
+        with pytest.raises(OSError, match="injected record"):
+            tier.attend(0, indices, md, q)
+        assert state.slots[0] == -1 and state.sealed[0]
+        monkeypatch.setattr(tier.store, "transfer", transfer)
+        got = tier.attend(0, indices, md, q)
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+        state.drop_hot(0)
+        tier.prediction = True
+        tier.previous[0][1] = [(0, int(state.versions[0]))]
+        tier.prefetch(0, [1])
+        assert 0 in tier.pending
+        # Cancellation returns the scheduler page to a different sequence while a read is pending.
+        k, v = torch.randn(2, 4, 512, device="cuda", dtype=torch.bfloat16)
+        loc = np.arange(4, dtype=np.int32)
+        pooled.store_kv(k, v, None, 0, owners=np.zeros(4, dtype=int), locations=loc)
+        assert not tier.pending
+        state.drop_hot(0)
+        tier.prefetch(0, [1])
+        assert not tier.pending
+        resident.store_kv(k, v, torch.as_tensor(loc, device="cuda"), 0)
+        ref = qsa_sparse_paged_attention(q, *views[:2], indices, table, md.token_to_req, **args(resident))
+        got = tier.attend(0, indices, md, q)
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+        import json
+        from freetoken.kvcache.qsa_trace import SelectionTrace
+
+        path = tmp_path / "selection.jsonl"
+        pooled.trace = SelectionTrace(path)
+        md.positions = torch.tensor([68, 68], dtype=torch.int32, device="cuda")
+        blocks = torch.tensor([[2, 16], [0, 16]], dtype=torch.int32, device="cuda")
+        pooled.trace.begin_layer(tier)
+        pooled.trace.record(0, blocks, md, 0)
+        blocks.fill_(-1)
+        tier.attend(0, indices, md, q)
+        pooled.trace.finish_layer(tier)
+        pooled.trace.close()
+        pooled.trace = None
+        recorded = [json.loads(line) for line in path.read_text().splitlines()]
+        assert [row["groups"] for row in recorded] == [[2, 16], [0, 16]]
+        assert all(row["gpu_plan_ms"] <= row["gpu_select_ms"] <= row["gpu_consume_ms"] for row in recorded)
+        assert recorded[0]["layer_batch_io"]["required_groups"] > 0
+
+        hot_address = pooled.k_cache(0).data_ptr()
+        pooled.rebuild(8)
+        assert pooled.k_cache(0).data_ptr() == hot_address
+        assert pooled.cmp_scratch_base == 128
+        assert not any(tier.layers[0].sealed)
+        assert tier.store.count == 128
+    finally:
+        pooled.close()

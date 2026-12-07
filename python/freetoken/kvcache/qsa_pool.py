@@ -71,6 +71,10 @@ class QSAKVCache(MHAKVCache):
         mrope: bool = False,
         kv_format: KVFormat = NONE,
         index_fp8: bool = False,
+        backing: str | None = None,
+        hot_groups: int = 1024,
+        prefetch: bool = False,
+        trace: str | None = None,
     ) -> None:
         if index_ratio < 1 or page_size % index_ratio != 0:
             # slot // index_ratio only names one group when a group never straddles a page.
@@ -98,12 +102,19 @@ class QSAKVCache(MHAKVCache):
         self._index_fp8 = index_fp8
         self._page_size = page_size
         self._mrope = mrope
+        self.tier = None
+        self.trace = None
+        if backing and (num_kv_heads, head_dim, index_ratio, kv_format.name, index_fp8) != (2, 256, 4, "nvfp4", True):
+            raise ValueError("unsupported QSA tier record geometry")
+        self._backing = backing
+        self._hot_groups = hot_groups
+        self._prefetch = prefetch
         super().__init__(
             num_kv_heads=num_kv_heads,
             num_layers=num_layers,
             head_dim=head_dim,
-            num_pages=num_pages,
-            page_size=page_size,
+            num_pages=hot_groups + num_req_slots if backing else num_pages,
+            page_size=index_ratio if backing else page_size,
             dtype=dtype,
             device=device,
             layer_ids=layer_ids,
@@ -111,6 +122,29 @@ class QSAKVCache(MHAKVCache):
         )
         self._zero_kv_slabs()
         self._alloc_index_tiers(num_pages)
+        self._init_tier()
+        if trace:
+            from .qsa_trace import SelectionTrace
+            self.trace = SelectionTrace(trace)
+
+    def _init_tier(self):
+        if self._backing:
+            from .qsa_tier import QSATier
+            self.tier = QSATier(self, self._backing, self._cmp_scratch_base,
+                                self._hot_groups, self._num_req_slots, self._prefetch)
+
+    def close(self):
+        if self.tier is not None:
+            self.tier.close()
+        if self.trace is not None:
+            self.trace.close()
+
+    def store_kv(self, k, v, out_loc, layer_id, *, owners=None, locations=None):
+        if self.tier is None:
+            return super().store_kv(k, v, out_loc, layer_id)
+        if owners is None or locations is None:
+            raise ValueError("tiered QSA writes need request slots and logical locations")
+        self.tier.write(layer_id, k, v, locations, owners, super().store_kv)
 
     def _zero_kv_slabs(self) -> None:
         # Defense-in-depth: the attend kernels pos-mask every K/V load (the real fix for
@@ -151,10 +185,14 @@ class QSAKVCache(MHAKVCache):
         # fails (OOM), null the K/V slab too and re-raise: a pool with a grown K/V slab and no
         # index slab would mis-serve silently. Rebuild is idle-only, so zeroing the ring here
         # cannot drop a live request's pending members.
+        if self.tier is not None:
+            self.tier.reset(num_pages * self._page_size // self._index_ratio)
+            self._scale_buffer.zero_()
         self._cmp_k_buffer = None
         self._pending_ring = None
         self._rope_positions = None
-        super().rebuild(num_pages)
+        if self.tier is None:
+            super().rebuild(num_pages)
         self._zero_kv_slabs()
         try:
             self._alloc_index_tiers(num_pages)
@@ -180,6 +218,11 @@ class QSAKVCache(MHAKVCache):
             if spec.attn_type is AttnType.QSA:
                 # One index-key row = all index layers at one position; a request slot holds a ring and one scratch slab row.
                 row = spec.index_head_dim * spec.num_index_layers
+                if getattr(config, "qsa_kv_backing", None):
+                    index = row * qsa_index_bytes(config) // spec.index_ratio
+                    main = spec_kv_bytes_per_token(spec, config, config.kv_format) - index
+                    per_token -= main
+                    fixed += (config.qsa_hot_groups + num_req_slots) * spec.index_ratio * main
                 ring = cls.ring_capacity_for(spec.index_ratio, getattr(config, "decode_rows_per_req", 1) - 1)
                 fixed += num_req_slots * row * (ring * _INDEX_DTYPE_BYTES + qsa_index_bytes(config))
                 if config.model_config.model_is_mrope:
@@ -197,6 +240,8 @@ class QSAKVCache(MHAKVCache):
             * self._index_head_dim
             * self._cmp_k_buffer.element_size()
         )
+        if self._backing:
+            return slab // (self._cmp_scratch_base * self._index_ratio) + (_ROPE_POS_BYTES if self._mrope else 0), swa
         return kv + slab // tokens + (_ROPE_POS_BYTES if self._mrope else 0), swa
 
     def cmp_k_cache(self, slot: int) -> torch.Tensor:

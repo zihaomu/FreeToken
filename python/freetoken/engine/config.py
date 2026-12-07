@@ -33,6 +33,10 @@ class EngineConfig:
     kv_cache_dtype: str = "auto"
     # --qsa-indexer-dtype: "auto" stores the QSA compressed index keys in the compute dtype
     qsa_indexer_dtype: str = "auto"
+    qsa_kv_backing: str | None = None
+    qsa_hot_groups: int = 1024
+    qsa_kv_prefetch: bool = False
+    qsa_trace: str | None = None
     moe_strategy: str = "auto"
     # old name of moe_strategy; __post_init__ folds it in
     moe_backend: str | None = field(default=None, repr=False)

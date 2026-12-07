@@ -22,6 +22,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     v_scale_ptr,
     indices_ptr,
     block_table_ptr,
+    hot_slots_ptr,
     token_to_req_ptr,
     partial_output_ptr,
     partial_lse_ptr,
@@ -38,6 +39,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     stride_v_scale,
     stride_indices_row,
     stride_table_req,
+    stride_hot_row,
     stride_output_row,
     stride_output_head,
     num_rows,
@@ -46,6 +48,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     TOPK: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     PAGE_TABLE_WIDTH: tl.constexpr,
+    HOT_SLOTS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     NUM_QUERY_HEADS: tl.constexpr,
@@ -93,19 +96,20 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         safe_token = tl.maximum(logical_token, 0)
         logical_page = safe_token // PAGE_SIZE
         page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-        )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request.to(tl.int64) * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
+        valid = (request >= 0) & (request < num_requests) & (logical_token >= 0)
+        if HOT_SLOTS:
+            # Each selection rank is four native columns, including the final partial group.
+            physical_page = tl.load(hot_slots_ptr + row * stride_hot_row + columns // PAGE_SIZE,
+                                    mask=valid, other=-1)
+        else:
+            valid &= logical_page < PAGE_TABLE_WIDTH
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request.to(tl.int64) * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
         # physical_page * block stride can overflow int32 for large caches.
         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
@@ -283,6 +287,8 @@ def qsa_sparse_paged_attention(
     kv_format: KVFormat = NONE,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    profile_rows: int | None = None,
+    hot_slots: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged K/V caches."""
 
@@ -316,7 +322,7 @@ def qsa_sparse_paged_attention(
 
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
-    base_programs = q.shape[0] * k_cache.shape[2]
+    base_programs = (profile_rows or q.shape[0]) * k_cache.shape[2]
     small_profile_limit = 8 if block_m <= 8 else 4
 
     # Tuned on GB300 for the Qwen-Air TP1, TP2, and TP4 attention shapes.
@@ -377,6 +383,7 @@ def qsa_sparse_paged_attention(
         v_scale_arg,
         logical_indices,
         block_table,
+        hot_slots if hot_slots is not None else block_table,
         token_to_req,
         partial_output,
         partial_lse,
@@ -393,6 +400,7 @@ def qsa_sparse_paged_attention(
         stride_v_scale,
         logical_indices.stride(0),
         block_table.stride(0),
+        hot_slots.stride(0) if hot_slots is not None else 0,
         out.stride(0),
         out.stride(1),
         q.shape[0],
@@ -401,6 +409,7 @@ def qsa_sparse_paged_attention(
         TOPK=logical_indices.shape[1],
         PAGE_SIZE=k_cache.shape[1],
         PAGE_TABLE_WIDTH=block_table.shape[1],
+        HOT_SLOTS=hot_slots is not None,
         GROUP_SIZE=group_size,
         HEAD_DIM=q.shape[2],
         NUM_QUERY_HEADS=q.shape[1],

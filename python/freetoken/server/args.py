@@ -534,6 +534,12 @@ def parse_args(
         "and the index query as plain e4m3 without scales. Independent of --kv-cache-dtype.",
     )
 
+    parser.add_argument("--qsa-kv-backing", help="Directory for an ephemeral preallocated KV file, or 'ram'.")
+    parser.add_argument("--qsa-hot-groups", type=int, default=ServerArgs.qsa_hot_groups,
+                        help="Resident closed 4-token groups per QSA layer. Open request tails are reserved separately.")
+    parser.add_argument("--qsa-kv-prefetch", action="store_true", help="Prefetch the preceding decode selection.")
+    parser.add_argument("--qsa-trace", help="Write sampled native QSA selections to a new JSONL file in eager mode.")
+
     parser.add_argument(
         "--text-model-only",
         action="store_true",

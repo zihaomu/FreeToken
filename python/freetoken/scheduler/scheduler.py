@@ -9,6 +9,8 @@ import torch
 from freetoken.core import Batch, Req
 from freetoken.env import ENV
 from freetoken.gpu_select import gpu_identity
+from freetoken.kvcache.base import QSAStorageError
+from freetoken.message.tokenizer import KV_STORAGE_ERROR
 from freetoken.message import (
     AbortBackendMsg,
     BaseBackendMsg,
@@ -259,13 +261,21 @@ class Scheduler(SchedulerIOMixin):
         forward_input = self._schedule_next_batch()
         ongoing_data = None
         if forward_input is not None:
-            with self.engine_stream_ctx:  # run the batch in the engine's stream
-                self.engine.stream.wait_stream(self.stream)
-                # COW-restore GDN snapshots for prefix hits ON THE ENGINE STREAM, after the
-                # cross-stream wait and before the forward reads the live slot (program order
-                # vs the prior batch's snapshot writes). Doing this on self.stream would race.
-                self._restore_linear_states(forward_input.batch)
-                ongoing_data = (forward_input, self._forward(forward_input))
+            try:
+                with self.engine_stream_ctx:  # run the batch in the engine's stream
+                    self.engine.stream.wait_stream(self.stream)
+                    # COW-restore GDN snapshots for prefix hits ON THE ENGINE STREAM, after the
+                    # cross-stream wait and before the forward reads the live slot (program order
+                    # vs the prior batch's snapshot writes). Doing this on self.stream would race.
+                    self._restore_linear_states(forward_input.batch)
+                    ongoing_data = (forward_input, self._forward(forward_input))
+            except QSAStorageError as exc:
+                self.engine.stream.synchronize()
+                # The preceding overlap batch can share these request objects. Drain
+                # unrelated rows before freeing the failed batch's private allocations.
+                self._process_last_data(last_data, discard={r.uid for r in forward_input.batch.reqs})
+                last_data = None
+                self._fail_qsa_batch(forward_input.batch, exc)
 
         # The drain issues GPU-visible writes to state the batch just launched still reads: the
         # page-table re-point and, for the paged-SWA pools, the full->swa (DSV4: full->window)
@@ -301,7 +311,11 @@ class Scheduler(SchedulerIOMixin):
         if forward_input is not None:
             # already inside engine_stream_ctx (run_forever); restore on the engine stream
             self._restore_linear_states(forward_input.batch)
-            ongoing_data = (forward_input, self._forward(forward_input))
+            try:
+                ongoing_data = (forward_input, self._forward(forward_input))
+            except QSAStorageError as exc:
+                self.engine.stream.synchronize()
+                self._fail_qsa_batch(forward_input.batch, exc)
 
         self._process_last_data(ongoing_data)
         self._flush_abort_acks()
@@ -328,7 +342,20 @@ class Scheduler(SchedulerIOMixin):
         self.sync_all_ranks()
         self.engine.shutdown()
 
-    def _process_last_data(self, last_data: ForwardData | None) -> None:
+    def _fail_qsa_batch(self, batch, error):
+        logger.error(f"QSA backing transfer failed for batch: {error}")
+        for req in batch.reqs:
+            self.prefill_manager.abort_req(req.uid)
+            self.decode_manager.abort_req(req.uid)
+            if req.table_idx != -1:
+                if req.mm_items and self.engine.encoder_cache is not None:
+                    self.engine.encoder_cache.release(req.uid, [item.hash for item in req.mm_items])
+                self.cache_manager.discard_failed_qsa_request(req, self.engine.kv_cache.tier)
+                self.table_manager.free(req.table_idx)
+                req.table_idx = -1
+        self.send_result([ErrorReplyMsg(uid=req.uid, error=str(error), code=KV_STORAGE_ERROR) for req in batch.reqs])
+
+    def _process_last_data(self, last_data: ForwardData | None, *, discard=()) -> None:
         if last_data is None:
             return
 
@@ -345,6 +372,8 @@ class Scheduler(SchedulerIOMixin):
                 generated = self._drain_verify(batch, output, reply, new_finished_reqs)
             else:
                 for i, req in enumerate(batch.reqs):
+                    if discard and req.uid in discard:
+                        continue
                     if isinstance(req, ChunkedReq):
                         # Don't cache intermediate chunks; the full prompt is cached once when the
                         # final chunk is processed. Caching here snapshots a handle the next chunk
@@ -839,6 +868,14 @@ class Scheduler(SchedulerIOMixin):
             self._reply_flush(msg.request_id, "timeout" if msg.timeout > 0 else "busy", error)
 
     def _reply_flush(self, request_id: str, status: str, error: str | None = None) -> None:
+        tier = getattr(getattr(getattr(self, "engine", None), "kv_cache", None), "tier", None)
+        if tier is not None and status == "ok":
+            import json
+
+            metrics = tier.metrics()
+            table = getattr(self.engine.model, "_ple_table", None)
+            metrics["ple_payload_read_bytes"] = getattr(table, "payload_read_bytes", None)
+            logger.info_rank0("QSA tier counters " + json.dumps(metrics))
         self.send_result([FlushCacheResultMsg(request_id=request_id, status=status, error=error)])
 
     def _current_cache_geometry(self) -> dict:

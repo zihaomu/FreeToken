@@ -1559,6 +1559,8 @@ class Engine:
 
     def shutdown(self) -> None:
         self.graph_runner.destroy_cuda_graphs()
+        if isinstance(self.kv_cache, QSAKVCache):
+            self.kv_cache.close()
         torch.distributed.destroy_process_group()
         destroy_distributed()
 
@@ -2112,6 +2114,23 @@ def _adjust_config(config: EngineConfig):
         # GGUF NVFP4 results are stored in the activation dtype before weight_scale_2 (~1e-4) multiplies them, which overflows fp16.
         raise ValueError("--dtype float16 with NVFP4 GGUF weight scales is unsupported (the unscaled results overflow float16); use bfloat16.")
     _validate_kv_format(config, model_config)
+    backing = getattr(config, "qsa_kv_backing", None)
+    if getattr(config, "qsa_kv_prefetch", False) and not backing:
+        raise ValueError("--qsa-kv-prefetch needs --qsa-kv-backing")
+    if backing or getattr(config, "qsa_trace", None):
+        if model_config.model_type != "qwen4_moe" or config.speculative_algorithm is not None:
+            raise ValueError("QSA KV tier and trace require non-speculative Qwen4 MoE")
+        if config.cuda_graph_max_bs or config.cuda_graph_bs:
+            raise ValueError("QSA KV tier and trace require eager execution; use --graph 0")
+        override("cuda_graph_max_bs", 0)
+        override("cuda_graph_bs", [])
+    if backing:
+        if config.kv_format is not FP4_E4M3_B16 or config.qsa_indexer_dtype != "fp8":
+            raise ValueError("QSA KV tier requires --kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8")
+        if config.qsa_hot_groups < model_config.qwen4_args.index_budget // 4 + 1:
+            raise ValueError("QSA hot pool needs the native selection plus one causal-tail group")
+        if config.num_token_override is None and config.num_page_override is None:
+            raise ValueError("specify logical backing capacity with --num-tokens or --num-pages")
     if config.attention_backend == "auto":
         override(
             "attention_backend",

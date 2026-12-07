@@ -124,6 +124,9 @@ class FlushCacheResultMsg(BaseTokenizerMsg):
     error: str | None = None
 
 
+KV_STORAGE_ERROR = "kv_storage_error"
+
+
 @dataclass
 class ErrorReplyMsg(BaseTokenizerMsg):
     # scheduler -> tokenizer/detokenizer worker -> frontend: a request the scheduler cannot
