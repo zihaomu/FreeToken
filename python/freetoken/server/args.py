@@ -521,7 +521,17 @@ def parse_args(
         "attention backends read "
         "them. They need --dtype bfloat16 and no tensor parallelism. An mtp draft stores its KV in the same format. "
         "DeepSeek-V4 stores only fp8_ds_mla and DeepSeek-V4.1 only nvfp4_ds_mla (their own packed fp8 / fp4 layouts, "
-        "named as in vLLM); 'auto' picks them there.",
+        "named as in vLLM); 'auto' picks them there. nvfp4 stores the QSA K/V as e2m1 values plus one e4m3 scale per 16 "
+        "channels and no global scale; only the qsa_sparse backend reads it, for qwen4_moe models.",
+    )
+
+    parser.add_argument(
+        "--qsa-indexer-dtype",
+        type=str,
+        default=ServerArgs.qsa_indexer_dtype,
+        choices=["auto", "fp8"],
+        help="How QSA models store the compressed index keys. 'auto' keeps the compute dtype; 'fp8' stores the keys "
+        "and the index query as plain e4m3 without scales. Independent of --kv-cache-dtype.",
     )
 
     parser.add_argument(
