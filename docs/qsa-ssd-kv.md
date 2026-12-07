@@ -53,3 +53,104 @@ Use `--observed-window` to replay the measured plan, selection and attention tim
 python benchmarks/qsa_kv_replay.py /tmp/qsa.jsonl --request 1 \
   --capacity-curve 513 768 1024 1536 2048 4096 8192
 ```
+
+## R9700 measurements, 2026-12-07
+
+One 29.86 GiB Radeon AI PRO R9700 (gfx1201), Samsung 9100 PRO 4 TB on ext4, PyTorch 2.14.0+rocm10.1.0 and Triton 3.8.0. The RadixArk checkpoint revision was `7d83fac3c8f038eebf69d6373e332853fb5001a7`. All tier comparisons used the same fused MoE, disk PLE and NVFP4 main KV with FP8 QSA index.
+
+### End-to-end streaming
+
+Logical capacity was 131,072 tokens, with up to two running requests, 1,024-token prefill chunks and eager decoding. For the serial test the tier held 1,536 closed groups per layer. The benchmark warmed both prompt and resume paths, then sent three GSM8K-derived 8,192-token prompts with 64 output tokens apiece. There were 189 individual inter-token intervals per mode. Each resume added a tool result, reused 8,128 prompt tokens, and generated 16 more tokens. Resume quantiles in this table use three samples.
+
+| Storage | Initial TTFT P50 (s) | Decode tok/s | Token interval P50 / P95 / P99 (ms) | Resume TTFT P50 / P95 / P99 (ms) | Output tok/s incl. initial prompt |
+|---|---:|---:|---:|---:|---:|
+| GDDR6 | 2.324 | 35.33 | 28.13 / 35.11 / 37.02 | 126.27 / 140.40 / 141.66 | 15.60 |
+| RAM | 5.333 | 25.31 | 39.63 / 47.18 / 49.77 | 304.10 / 312.88 / 313.66 | 8.12 |
+| SSD demand | 6.225 | 22.62 | 45.78 / 51.56 / 55.77 | 318.01 / 345.30 / 347.73 | 7.19 |
+| SSD previous step | 6.101 | 20.23 | 49.05 / 53.88 / 56.79 | 350.06 / 372.95 / 374.99 | 6.92 |
+
+All three tier modes generated the same text as the resident control for all six measured requests. The measured SSD demand requests submitted 1,217,912,832 KV read bytes and 256,327,680 KV write bytes. PLE independently requested 51,290,112 payload bytes. The single-request preceding-step predictor issued no additional reads in this configuration because the previous selection remained hot.
+
+### Allocated capacity
+
+| Logical tokens | Hot groups per layer | GDDR6 control free after initialization | SSD free after initialization | Work exercised |
+|---:|---:|---:|---:|---|
+| 131,072 | 1,536 | 5.47 GiB | 6.14 GiB | Serial 8K generation and prefix resume |
+| 1,048,576 | 32,000 | 0.28 GiB | 5.22 GiB | SSD served a 130,944-token prompt, its continuation and two concurrent prefix forks |
+| 1,179,648 | 8,000 | Allocation failed | 5.69 GiB | SSD served a 32,768-token prompt and a continuation |
+
+The 1,048,576-token pool reserved 10,738,073,600 file bytes and 737,349,120 bytes of hot main KV. The long initial prompt crossed the 128,000-token hot budget and generated 16 tokens in 62.83 s including prefill. Its continuation reused 130,880 tokens and completed in 1.10 s including generation. The two concurrent branches each reused 130,944 tokens. The larger resident pool failed when another 780 MiB allocation met 304 MiB of free device memory. These capacities are aggregate scheduler tokens. The longest prompt served in this study was 130,944 tokens.
+
+### Correctness and recovery
+
+An instrumented resident run and an SSD run with 513 hot groups processed the same 2,243-token input and its continuation. All 150 native Top-k tensors, 150 QSA attention tensors and 15 full final-logit tensors had identical byte hashes. The pool test also compares stored codes and scales byte for byte, covers 3/4/5 and 63/64/65 boundaries, and exercises append, fork, slot reuse, failed demand reads, stale prediction and idle rebuild. In HTTP fault injection, both a permanent read error and a permanent write error returned a terminal `kv_storage_error`. The same worker then served short and long requests after each fault.
+
+### Decode selection reuse
+
+One resident decode trace per context supplied 63 observed steps across ten layers. The table measures overlap with the immediately preceding step and the selected-group LRU hit rate, excluding the first observation in each layer. New KV writes, cache sharing across requests and prefill traffic are outside this particular trace model.
+
+| Input tokens | Previous-step overlap | 513 hot groups | 1,024 | 1,536 | 4,096 |
+|---:|---:|---:|---:|---:|---:|
+| 8,192 | 72.4% | 72.5% | 91.9% | 95.7% | 95.9% |
+| 32,768 | 63.9% | 63.9% | 78.1% | 82.7% | 90.0% |
+| 130,944 | 65.8% | 65.8% | 80.4% | 84.8% | 88.5% |
+
+### Concurrent requests and graph reference
+
+Two clients replayed distinct 8K prompts and then appended tool results to their own cached prefixes. The resume distribution uses 20 requests per mode. The separate FreeToken serving benchmark ran four GSM8K requests at concurrency two, with 64 generated tokens each.
+
+| Storage | Concurrent resume TTFT P50 / P95 / P99 (ms) | Concurrent resume token interval P99 (ms) | ft bench output tok/s | Sampled device peak (GiB) |
+|---|---:|---:|---:|---:|
+| GDDR6 | 173.82 / 279.06 / 292.27 | 72.72 | 16.89 | 25.15 |
+| SSD previous step | 378.18 / 628.09 / 703.84 | 172.07 | 7.45 | 25.77 |
+
+With two active 8K requests the sampled whole-device peak was higher for the SSD path, even though its fixed main-KV allocation was smaller. The monitor read the DRM VRAM counter every 100 ms across loading and serving.
+
+```sh
+python -m freetoken.cli bench serve --base-url http://127.0.0.1:1919 \
+  --backend openai-chat --workload gsm8k --dataset-path /data/gsm8k-8k.jsonl \
+  --bs 2 --num-prompts 4 --output-len 64 --ignore-eos
+```
+
+The original graph-enabled resident configuration (one request, 12,288-token pool, five inputs, 128 output tokens) measured 53.88 decode tok/s and 2.42 s median TTFT on this checkout.
+
+### File and RAM replay
+
+Each replay covered 630 layer selections from one 8K request. GPU events supplied three reference times per layer, covering planning, native selection and earliest resident attention consumption. The hot budget was 1,536 groups per layer with at most 128 reads in flight and eight reader threads. The table gives the median of trial quantiles, with three rotated trials for 4 KiB layouts and one trial for each compact layout. Data-ready time counts completion of the last necessary transfer. Dispatch-ready time also includes returning and validating the actual selection. All delays start at the scheduled plan time, so they include outstanding work from earlier layers.
+
+| Backing / record | Policy | Dispatch-ready P50 / P95 / P99 (ms) | Data-ready P99 (ms) | Data late (layers / 630) | Submitted / physical read (MiB) |
+|---|---|---:|---:|---:|---:|
+| RAM / 4,096 B | demand | 0.99 / 1.84 / 19.69 | 19.63 | 616 | 73.7 / 0.0 |
+| RAM / 4,096 B | previous | 0.93 / 1.79 / 15.96 | 15.92 | 616 | 73.7 / 0.0 |
+| RAM / 4,096 B | oracle | 0.86 / 1.62 / 10.63 | 10.59 | 603 | 73.7 / 0.0 |
+| SSD warm / 4,096 B | demand | 1.04 / 9.79 / 35.05 | 34.96 | 616 | 73.7 / 0.0 |
+| SSD warm / 4,096 B | previous | 1.00 / 8.81 / 33.55 | 33.45 | 616 | 73.7 / 0.0 |
+| SSD warm / 4,096 B | oracle | 0.97 / 9.38 / 33.12 | 33.02 | 613 | 73.7 / 0.0 |
+| SSD cold-start / 4,096 B | demand | 1.03 / 24.70 / 54.72 | 54.66 | 616 | 73.7 / 79.6 |
+| SSD cold-start / 4,096 B | previous | 0.99 / 32.34 / 56.59 | 56.53 | 616 | 73.7 / 79.6 |
+| SSD cold-start / 4,096 B | oracle | 0.94 / 32.98 / 57.07 | 57.00 | 607 | 73.7 / 79.5 |
+| SSD warm / 2,304 B | demand | 0.94 / 12.44 / 38.22 | 38.13 | 616 | 41.5 / 0.0 |
+| SSD warm / 2,304 B | previous | 1.01 / 5.49 / 30.76 | 30.67 | 616 | 41.5 / 0.0 |
+| SSD warm / 2,304 B | oracle | 0.94 / 8.58 / 32.64 | 32.55 | 611 | 41.5 / 0.0 |
+| SSD cold-start / 2,304 B | demand | 1.03 / 30.80 / 55.76 | 55.67 | 616 | 41.5 / 45.3 |
+| SSD cold-start / 2,304 B | previous | 0.97 / 10.30 / 34.68 | 34.63 | 616 | 41.5 / 45.3 |
+| SSD cold-start / 2,304 B | oracle | 0.91 / 10.31 / 34.88 | 34.83 | 605 | 41.5 / 45.3 |
+
+The similar end-to-end RAM and buffered SSD rates under this workload put the host selection round-trip, staging and slot management on the critical path for further profiling. The storage-read counters show how much work reaches the device in cold-start and warm replay.
+
+On the same first measured 8K prompt the resident path recorded 33.22 decode tok/s with GPU-event tracing and 33.49 tok/s with tracing off. Replay timestamps include the tracing overhead.
+
+Longer-context sensitivity runs used a cold-start 4 KiB file, the same 1,536-group budget, a fixed 1.00 ms plan-to-selection lead and 0.25 ms selection-to-consumption budget. Each row is one 630-layer-selection replay.
+
+| Input tokens | Policy | Batch ready P50 / P95 / P99 (ms) | Physical read (MiB) |
+|---:|---|---:|---:|
+| 32,768 | demand | 2.80 / 80.50 / 130.36 | 211.3 |
+| 32,768 | previous | 2.40 / 56.10 / 76.94 | 213.2 |
+| 32,768 | oracle | 1.81 / 44.21 / 69.44 | 212.6 |
+| 130,944 | demand | 2.74 / 99.66 / 111.94 | 237.9 |
+| 130,944 | previous | 2.34 / 244.81 / 257.14 | 236.8 |
+| 130,944 | oracle | 1.64 / 84.33 / 97.74 | 238.3 |
+
+### Chat tool result and cancellation
+
+A chat request with 8,014 input tokens used the `lookup_meeting_code` schema and an example call. Both models emitted the structured call. After a 200 ms pause the client returned `73429` as a tool message. Both resident and SSD runs answered `73429`. The SSD continuation reused 8,000 tokens. With a separate zero-shot prompt both modes had responded in prose without invoking the tool. A live disconnect during SSD decoding was followed by successful generation on two forks in the same worker.
