@@ -21,6 +21,7 @@ RATIO = 4
 RECORD = 4096
 PAYLOAD = 2304
 IO_BATCH = 128
+IO_WORKERS = 8
 
 
 class GroupStore:
@@ -146,7 +147,7 @@ class QSATier:
         self.prediction = prediction
         self.layers = [LayerSlots(groups, hot, requests) for _ in range(pool._num_index_layers)]
         self.store = GroupStore(path, len(self.layers) * groups)
-        self.io = ThreadPoolExecutor(max_workers=8, thread_name_prefix="qsa-kv")
+        self.io = ThreadPoolExecutor(max_workers=IO_WORKERS, thread_name_prefix="qsa-kv")
         self.stage = torch.zeros((IO_BATCH, RECORD), dtype=torch.uint8, device="cpu", pin_memory=True)
         self.host = self.stage.numpy()
         self.staging_ready = torch.cuda.Event()
@@ -162,15 +163,19 @@ class QSATier:
         return [section.view(self.hot + self.requests, -1) for section in sections]
 
     def _persist(self, layer, keys):
+        if not keys:
+            return
+        from freetoken.kernel.triton.qsa.tier import copy_records
+
         state = self.layers[layer]
         views = self._views(layer)
         for start in range(0, len(keys), IO_BATCH):
             batch = keys[start:start + IO_BATCH]
-            slots = torch.as_tensor(state.slots[batch], device=self.pool.device, dtype=torch.long)
-            packed = torch.cat([v.index_select(0, slots) for v in views], dim=1)
+            slots = torch.as_tensor(state.slots[batch], device=self.pool.device)
+            packed = torch.empty((len(batch), RECORD), dtype=torch.uint8, device=self.pool.device)
+            copy_records(views, slots, packed, pack=True)
             self.staging_ready.synchronize()
-            with_padding = torch.nn.functional.pad(packed, (0, RECORD - PAYLOAD))
-            self.stage[:len(batch)].copy_(with_padding, non_blocking=True)
+            self.stage[:len(batch)].copy_(packed, non_blocking=True)
             self.staging_ready.record()
             self.staging_ready.synchronize()
             for _, run in groupby(enumerate(batch), lambda item: item[1] - item[0]):
@@ -205,12 +210,11 @@ class QSATier:
                         raise RuntimeError(f"missing QSA tail for group {key}")
                     previous[key] = int(tail)
             state.reserve(closed)
-            views = self._views(layer)
             for key, row, full in zip(keys, bounds[:-1], complete):
                 owner = owners[row]
                 if full:
                     if key in previous:
-                        for view in views:
+                        for view in self._views(layer):
                             view[state.slots[key]].copy_(view[previous[key]])
                         state.tails[owner] = -1
                 else:
@@ -246,7 +250,38 @@ class QSATier:
         self.stats["unused_prefetch"] += len(self.pending)
         self.pending.clear()
 
+    def _read_demand(self, layer, demand):
+        # A prefetch hit can interrupt either the file extent or the destination rows.
+        runs = []
+        previous_row = previous_key = -2
+        for row, key in demand:
+            if row == previous_row + 1 and key == previous_key + 1:
+                runs[-1][1] += 1
+            else:
+                runs.append([row, row + 1, key])
+            previous_row, previous_key = row, key
+
+        def read(extents):
+            for first, end, key in extents:
+                self.store.transfer(layer * self.groups + key, self.host[first:end])
+
+        # Warm page-cache reads usually cost less than a handoff to a worker.
+        if len(runs) <= IO_WORKERS or self.store.memory is not None:
+            read(runs)
+        else:
+            width = (len(runs) + IO_WORKERS - 1) // IO_WORKERS
+            futures = [self.io.submit(read, runs[i:i + width]) for i in range(0, len(runs), width)]
+            # Drain every writer to the pinned stage before exposing an error to the scheduler.
+            for future in futures:
+                future.exception()
+            for future in futures:
+                future.result()
+
     def _restore(self, layer, keys):
+        if not keys:
+            return
+        from freetoken.kernel.triton.qsa.tier import copy_records
+
         state = self.layers[layer]
         views = self._views(layer)
         for key in keys:
@@ -255,7 +290,7 @@ class QSATier:
         for start in range(0, len(keys), IO_BATCH):
             batch = keys[start:start + IO_BATCH]
             self.staging_ready.synchronize()
-            futures = []
+            demand = []
             for i, key in enumerate(batch):
                 prepared = self.pending.pop(key, None)
                 if prepared is not None:
@@ -264,36 +299,26 @@ class QSATier:
                         memoryview(self.host[i])[:] = data
                         self.stats["prefetch_hits"] += 1
                         continue
-                futures.append(self.io.submit(self.store.transfer, layer * self.groups + key, self.host[i]))
-            # Every worker must release its pinned row even when a sibling read fails.
-            for future in futures:
-                future.exception()
-            for future in futures:
-                future.result()
+                demand.append((i, key))
+            self._read_demand(layer, demand)
             packed = self.stage[:len(batch)].to(self.pool.device, non_blocking=True)
-            slots = torch.as_tensor(state.slots[batch], device=self.pool.device, dtype=torch.long)
-            offset = 0
-            for view in views:
-                size = view.shape[1]
-                view.index_copy_(0, slots, packed[:, offset:offset + size])
-                offset += size
+            slots = torch.as_tensor(state.slots[batch], device=self.pool.device)
+            copy_records(views, slots, packed, pack=False)
             self.staging_ready.record()
         self.stats["miss_groups"] += len(keys)
 
     def attend(self, layer_id, indices, md, q):
         """Run the resident attention kernel over the original selection and a parallel slot table."""
         from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+        from freetoken.kernel.triton.qsa.tier import physical_groups
 
         layer = self.pool._dense(layer_id)
         keys_buffer = self.pool.k_cache(layer_id)
         values_buffer = self.pool.v_cache(layer_id)
         state = self.layers[layer]
         # Expansion emits four consecutive tokens per full group, then the causal tail.
-        first = indices[:, ::RATIO].long()
-        req = md.token_to_req.long()[:, None]
-        page = md.block_table[req, first.clamp_min(0) // self.pool._page_size]
-        groups = torch.where(first >= 0, page * (self.pool._page_size // RATIO)
-                             + first % self.pool._page_size // RATIO, -1).cpu().numpy()
+        groups = physical_groups(indices, md.token_to_req, md.block_table,
+                                 self.pool._page_size, RATIO).cpu().numpy()
         out = torch.empty_like(q)
 
         def consume(lo, hi):

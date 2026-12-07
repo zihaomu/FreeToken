@@ -28,7 +28,7 @@ All four sections follow token, head, channel order. A compact GPU group occupie
 
 Shared radix prefixes use the same scheduler physical groups. Writing a new group at offset zero advances that group's generation. Pending reads never publish a GPU mapping from a worker thread. Workers finish before a record is overwritten. The engine stream orders slot reuse after attention, a HIP event guards pinned-buffer reuse, and a failed demand read invalidates the reserved mapping. Idle rebuild drains I/O, resets logical mappings and resizes the backing store. Prefix and GDN snapshot retention continue to follow the scheduler's existing policy.
 
-Prefill groups each chunk's queries by their real selection. When their union exceeds the hot budget the tier recursively splits the query rows. The attention kernel uses the original expanded indices, masks, order and split-K geometry, with one hot-slot lookup per four columns. The hot pool must fit a full selection plus one causal-tail group, or 513 closed groups on this model. The staging buffer holds 128 aligned pages (512 KiB pinned). Up to eight host reader threads submit buffered file reads. Buffered reads may be satisfied by the filesystem cache.
+Prefill groups each chunk's queries by their real selection. When their union exceeds the hot budget the tier recursively splits the query rows. The attention kernel uses the original expanded indices, masks, order and split-K geometry, with one hot-slot lookup per four columns. The hot pool must fit a full selection plus one causal-tail group, or 513 closed groups on this model. The staging buffer holds 128 aligned pages (512 KiB pinned). One Triton dispatch translates each layer's expanded selection to 32-bit physical group IDs. A second kernel packs or restores the K/V codes and scales for an entire I/O batch in one dispatch. The host merges reads when both the file records and their destination rows are consecutive. The caller handles RAM reads and file reads with up to eight extents. Larger file reads are divided among up to eight workers. Buffered reads may be satisfied by the filesystem cache.
 
 ## Reproduce the measurements
 
@@ -70,6 +70,25 @@ Logical capacity was 131,072 tokens, with up to two running requests, 1,024-toke
 | SSD previous step | 6.101 | 20.23 | 49.05 / 53.88 / 56.79 | 350.06 / 372.95 / 374.99 | 6.92 |
 
 All three tier modes generated the same text as the resident control for all six measured requests. The measured SSD demand requests submitted 1,217,912,832 KV read bytes and 256,327,680 KV write bytes. PLE independently requested 51,290,112 payload bytes. The single-request preceding-step predictor issued no additional reads in this configuration because the previous selection remained hot.
+
+### Faster SSD demand reads and GPU record transfers
+
+Three same-card A/B pairs compared the SSD tier at `d6bc30c` with grouped demand reads and fused GPU address translation and record transfers. Each process warmed up before measuring the same three 8,192-token prompts, 64-token greedy outputs and 16-token continuations. The pooled comparison has nine initial requests, nine resumes and 567 observed inter-token intervals per version. Each pair used eager decoding, a 131,072-token logical pool, 1,536 hot groups per QSA layer and demand reads. The third pair confirmed the final implementation at 22.40 and 23.32 decode tok/s. The larger hot pool and the resident control each used one three-prompt run.
+
+| Configuration | Prefill tok/s | Decode tok/s | Initial TTFT P50 (s) | Token interval P50 / P95 / P99 (ms) | Resume TTFT P50 / P95 / P99 (ms) |
+|---|---:|---:|---:|---:|---:|
+| Original, 1,536 hot groups | 1,329 | 21.72 | 6.17 | 45.94 / 51.61 / 55.82 | 328.07 / 362.96 / 363.03 |
+| Optimized, 1,536 hot groups | 1,886 | 23.59 | 4.36 | 43.13 / 46.79 / 49.26 | 263.89 / 271.79 / 272.38 |
+| Optimized, 2,112 hot groups | 2,718 | 26.06 | 3.02 | 39.02 / 41.67 / 42.88 | 167.52 / 169.62 / 169.80 |
+| Resident eager control | 3,488 | 30.23 | 2.36 | 33.68 / 34.83 / 35.16 | 142.11 / 143.11 / 143.19 |
+
+In a separate three-prompt run, retaining the GPU changes and reverting only the host reader to one task per record yielded 22.99 decode tok/s, 4.61 s median initial TTFT and 53.36 ms token-interval P99. Both 1,536-group versions in the paired comparison requested 1,161.49 MiB of KV reads per three-prompt run and produced identical greedy text. Adding 576 groups per layer cost 12.66 MiB across ten layers and eliminated KV reads for this serial 8K workload. At concurrency two, `ft bench serve` completed all four GSM8K requests (32,167 input and 256 output tokens) with total output throughput rising from 7.42 to 10.58 tok/s. Its median TTFT fell from 9.82 to 6.65 s.
+
+A 32,768-token input with 4,096 hot groups per layer exercised a larger working set. Both versions requested 6,231.46 MiB of KV reads across the initial prompt and its continuation and produced identical greedy text. Prefill rose from 923 to 1,315 tok/s, TTFT fell from 35.54 to 24.98 s, and decode rose from 21.03 to 22.37 tok/s. The 63 measured token intervals had P50/P95/P99 of 48.40/51.82/55.01 ms before and 45.08/49.53/50.49 ms after. The one resumed request reused 32,704 tokens and reached its first token in 404 versus 260 ms.
+
+On a separate instrumented 8K prompt and continuation, the mean host time inside the tier's attention call fell from 0.98 to 0.67 ms per decode layer. Restoring missing records accounted for 0.47 and 0.26 ms respectively, at 11.24 misses per layer in both versions. The optimized host demand read accounted for 0.16 ms per layer. These nested intervals include waits for queued GPU work.
+
+A host-only replay fed both readers the same 630 layer selections and 73.70 MiB of logical reads. Warm page-cache reads took 145 versus 82 ms in total and produced zero physical read bytes. After `fdatasync` and `POSIX_FADV_DONTNEED`, total read time fell from 171 to 100 ms and per-layer read P99 fell from 3.72 to 1.46 ms. Physical reads were 79.66 and 78.95 MiB. Values are medians of three trials. The optimized tier also matched the resident reference on all 150 Top-k, 150 attention and 15 final-logit tensor hashes at 513 hot groups.
 
 ### Allocated capacity
 
@@ -116,7 +135,7 @@ The original graph-enabled resident configuration (one request, 12,288-token poo
 
 ### File and RAM replay
 
-Each replay covered 630 layer selections from one 8K request. GPU events supplied three reference times per layer, covering planning, native selection and earliest resident attention consumption. The hot budget was 1,536 groups per layer with at most 128 reads in flight and eight reader threads. The table gives the median of trial quantiles, with three rotated trials for 4 KiB layouts and one trial for each compact layout. Data-ready time counts completion of the last necessary transfer. Dispatch-ready time also includes returning and validating the actual selection. All delays start at the scheduled plan time, so they include outstanding work from earlier layers.
+The standalone scheduling replay uses its own per-record reads and scatter path. Each replay covered 630 layer selections from one 8K request. GPU events supplied three reference times per layer, covering planning, native selection and earliest resident attention consumption. The hot budget was 1,536 groups per layer with at most 128 reads in flight and eight reader threads. The table gives the median of trial quantiles, with three rotated trials for 4 KiB layouts and one trial for each compact layout. Data-ready time counts completion of the last necessary transfer. Dispatch-ready time also includes returning and validating the actual selection. All delays start at the scheduled plan time, so they include outstanding work from earlier layers.
 
 | Backing / record | Policy | Dispatch-ready P50 / P95 / P99 (ms) | Data-ready P99 (ms) | Data late (layers / 630) | Submitted / physical read (MiB) |
 |---|---|---:|---:|---:|---:|

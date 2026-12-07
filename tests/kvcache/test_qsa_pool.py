@@ -276,6 +276,7 @@ def test_tier_preserves_encoded_groups_on_append_fork_and_slot_reuse(tmp_path, m
             data = bytearray(RECORD)
             tier.store.transfer(group, data)
             assert data[:PAYLOAD] == expected.tobytes()
+            assert data[PAYLOAD:] == bytes(RECORD - PAYLOAD)
         # Both branches see the same first page. Only the physical page for the suffix differs.
         indices = torch.tensor([[8, 9, 10, 11, 64, 65, 66, 67, 68, -1, -1],
                                 [0, 1, 2, 3, 64, 65, 66, 67, 68, -1, -1]], device="cuda", dtype=torch.int32)
@@ -288,6 +289,17 @@ def test_tier_preserves_encoded_groups_on_append_fork_and_slot_reuse(tmp_path, m
         assert tier.stats["miss_groups"] > 0
 
         state = tier.layers[0]
+        # Restore three consecutive records with a prefetched row between two demand reads.
+        adjacent = torch.arange(12, device="cuda", dtype=torch.int32).expand(2, -1).contiguous()
+        for key in (0, 1, 2):
+            state.drop_hot(key)
+        tier.prediction = True
+        tier.previous[0][1] = [(1, int(state.versions[1]))]
+        tier.prefetch(0, [1])
+        expected = qsa_sparse_paged_attention(q, *views[:2], adjacent, table, md.token_to_req, **args(resident))
+        torch.testing.assert_close(tier.attend(0, adjacent, md, q), expected, rtol=0, atol=0)
+        assert tier.stats["prefetch_hits"] == 1
+
         state.drop_hot(0)
         transfer = tier.store.transfer
         def failed_read(record, data, write=False):
