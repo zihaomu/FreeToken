@@ -7,12 +7,12 @@ import requests
 from tokenizers import Tokenizer
 
 
-def request(url, text, output):
+def request(url, text, output, *, timeout=3600):
     params = dict(model="model", prompt=text, temperature=0, max_tokens=output, ignore_eos=True,
                   stream=True, stream_options=dict(include_usage=True, continuous_usage_stats=True))
     started = time.monotonic()
     arrivals, chunks, timings = [], [], {}
-    with requests.post(url + "/v1/completions", json=params, stream=True, timeout=3600) as response:
+    with requests.post(url + "/v1/completions", json=params, stream=True, timeout=timeout) as response:
         response.raise_for_status()
         for line in response.iter_lines(chunk_size=1):
             if not line.startswith(b"data: {"):

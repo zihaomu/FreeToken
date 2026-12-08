@@ -12,6 +12,47 @@ python -m freetoken --model /model --text-model-only --moe-strategy fused \
 
 Use the same command with `--qsa-kv-backing ram` for a host-memory control. Omit the two tier options for the resident control. The prototype runs eager text inference with TP=1 and speculative decoding disabled. `--qsa-kv-prefetch` enables the preceding-step predictor. Native QSA always chooses the final read set.
 
+## Launch four independent 1M contexts on one R9700
+
+The run used the `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint, a gfx1201 R9700 with 29.86 GiB of VRAM, and an ext4 filesystem on a Samsung 9100 PRO. The server preallocates a 40.04 GiB file for this configuration. Point `QSA_SSD_DIR` at a writable directory on the NVMe drive with at least 41 GiB free.
+
+Run the following from the root of this branch. Mount the complete checkpoint, including its `tokenizer-compat` directory. The benchmark host used a local FreeToken environment with PyTorch 2.14.0+rocm10.1.0, Triton 3.8.0 and the ROCm extensions already built. On that host, the image can be recreated from the stopped environment with `docker commit ft-rdna4-qwen4-test freetoken-qsa-r9700:local`. On another host, set `QSA_IMAGE` to a prepared FreeToken ROCm image with these dependencies and Python at `/opt/venv/bin/python`.
+
+```bash
+QSA_IMAGE=${QSA_IMAGE:-freetoken-qsa-r9700:local}
+QSA_MODEL_DIR=${QSA_MODEL_DIR:-"$PWD/../hf-models/RadixArk/Qwen4-35B-A3B-NVFP4"}
+QSA_SSD_DIR=${QSA_SSD_DIR:-"$PWD/../qsa-ssd-data"}
+QSA_RENDER_NODE=${QSA_RENDER_NODE:-/dev/dri/renderD128}
+gpu_id=$(cat "/sys/class/drm/${QSA_RENDER_NODE##*/}/device/unique_id")
+mkdir -p "$QSA_SSD_DIR"
+
+docker run -d --name ft-qsa-4m --network none --shm-size 16g \
+  --device /dev/kfd --device "$QSA_RENDER_NODE" \
+  -e "ROCR_VISIBLE_DEVICES=GPU-$gpu_id" \
+  -e PYTORCH_ROCM_ARCH=gfx1201 -e FREETOKEN_ROCM_ARCH=gfx1201 \
+  -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=1 -e PYTHONPATH=/src/python \
+  -v "$PWD:/src:ro" -v "$QSA_MODEL_DIR:/model:ro" -v "$QSA_SSD_DIR:/study" \
+  "$QSA_IMAGE" /opt/venv/bin/python -m freetoken \
+    --model /model --text-model-only --moe-strategy fused --ple-backend disk \
+    --graph 0 --enable-timings-report --kv-cache-dtype nvfp4 --qsa-indexer-dtype fp8 \
+    --max-prefill-length 512 --max-running-requests 4 \
+    --max-seq-len-override 1048576 --num-tokens 4198400 \
+    --host 127.0.0.1 --port 18746 --qsa-kv-backing /study --qsa-hot-groups 32768
+```
+
+`--max-seq-len-override` sets the per-request window, including output tokens. `--num-tokens` sizes the pool shared by all four requests and includes 4,096 extra tokens for scheduling. The index stays in FP8 on the GPU. Each QSA layer keeps 32,768 hot groups on the GPU and fetches missing main KV from the SSD on demand. In earlier runs, 1,024-token prefill chunks with 65,536 or 98,304 hot groups exhausted GPU memory while allocating the indexer's 128 MiB temporary buffer.
+
+The server listens on the container's loopback interface. After `docker logs ft-qsa-4m` reports that the API is ready, check its health from inside the container. To run the benchmark, place a JSONL file named `corpus.jsonl` with at least four GSM8K-style `{"question": "..."}` records in `QSA_SSD_DIR`. Run the client against a dedicated server because it flushes the prefix cache.
+
+```bash
+docker exec ft-qsa-4m curl -fsS http://127.0.0.1:18746/health
+docker exec ft-qsa-4m /opt/venv/bin/python /src/benchmarks/qsa_kv_4x1m.py \
+  --tokenizer /model/tokenizer-compat/tokenizer.json --dataset /study/corpus.jsonl \
+  --length 1048448 > "$QSA_SSD_DIR/four-streams.jsonl"
+```
+
+On December 8, 2026, four distinct 1,048,448-token prompts each generated 32 tokens and then resumed twice for 64 tokens per client. Decode throughput during the overlap of all four resumed streams was **44.02 tok/s** (43.79 and 44.43 tok/s by round). Including request submission and first-token waits, the two resumed batches delivered **22.32 output tok/s**. The 504 observed inter-token gaps had P50/P95/P99 of 83.89/102.14/195.22 ms. For the initial uncached batch, the four first tokens arrived 30.1, 59.5, 88.2 and 117.4 minutes after submission.
+
 ## Layout and lifetime
 
 The scheduler continues to allocate logical 64-token pages. The GPU holds the full FP8 compressed index, position data, GDN state and snapshots. Each of the ten QSA layers has an independent hot pool, plus one slot per request-table row for open groups. The file offset for a four-token group is `4096 * (layer_slot * logical_group_count + physical_token_slot // 4)`. The logical capacity includes one dummy scheduler page.
